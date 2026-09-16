@@ -28,6 +28,17 @@ class Dial(QWidget):
 
     def __init__(self, diameter: int = 84, parent=None) -> None:
         super().__init__(parent)
+        # super().__init__(parent) attaches this widget to its parent
+        # immediately — if that parent is itself mid-show/hide/collapse at
+        # that exact moment, Qt can synchronously deliver a paintEvent or
+        # hideEvent to this Dial before any of the lines below have run.
+        # Reproduced directly, twice, with two different attributes
+        # (self._timer, then self._d): AttributeError from code that assumed
+        # __init__ always finishes before any event handler runs. This flag
+        # is the general fix — paintEvent/showEvent/hideEvent all check it
+        # first — rather than defending each attribute one at a time as the
+        # next one turns up.
+        self._ready = False
         self._d = diameter
         self._state = "idle"
         self._t0 = time.monotonic()
@@ -37,6 +48,7 @@ class Dial(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(1000 // _FPS)
         self._timer.timeout.connect(self.update)
+        self._ready = True
         self._sync_timer()
 
     # ── State ────────────────────────────────────────────
@@ -53,6 +65,8 @@ class Dial(QWidget):
         return self._state
 
     def _sync_timer(self) -> None:
+        if not getattr(self, "_ready", False):
+            return
         should = self._state in _ANIMATED and self.isVisible() and not motion.reduced_motion()
         if should and not self._timer.isActive():
             self._timer.start()
@@ -65,11 +79,14 @@ class Dial(QWidget):
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
-        self._timer.stop()
+        if getattr(self, "_ready", False):
+            self._timer.stop()
 
     # ── Paint ────────────────────────────────────────────
 
     def paintEvent(self, event) -> None:
+        if not getattr(self, "_ready", False):
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
 

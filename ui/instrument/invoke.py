@@ -134,7 +134,18 @@ class InvokeLine(QWidget):
             self.setGeometry(target)
 
     def _resize_to_content(self) -> None:
-        QTimer.singleShot(0, lambda: self._place(animate_open=False))
+        # A bound method passed directly to singleShot is skipped automatically
+        # if its receiver is deleted before it fires — PySide6 tracks that. A
+        # lambda wrapping the call is not: it has no receiver Qt can identify,
+        # so it runs unconditionally and crashes if `self` is already gone
+        # (confirmed directly against the equivalent bug in
+        # ui/panel/mike_panel.py's scroll_to_bottom — same shape, same fix).
+        def _apply() -> None:
+            import shiboken6
+            if shiboken6.isValid(self):
+                self._place(animate_open=False)
+
+        QTimer.singleShot(0, _apply)
 
     def activate(self, start_listening: bool = False) -> None:
         self.clear_response()

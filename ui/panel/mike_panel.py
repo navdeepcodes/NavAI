@@ -17,13 +17,13 @@ from __future__ import annotations
 from html import escape
 
 from PySide6.QtCore import Qt, QObject, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QKeyEvent
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QKeyEvent
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea,
     QVBoxLayout, QWidget,
 )
 
-from ui.panel import style
+from ui.panel import markdown_lite, style
 from ui.panel.mark import PresenceMark
 
 STATE_WORD = {
@@ -56,15 +56,68 @@ class _Voice(QWidget):
         p.setRenderHint(QPainter.Antialiasing, True)
         listening = self._state in ("listening",)
         colour = style.qaccent() if listening else QColor(style.INK_MUTE)
-        p.setPen(Qt.NoPen)
-        p.setBrush(colour)
-        # a small, clean capsule — a microphone reduced to its essence
+        # stroke-only, matching _Attach's weight — a filled capsule read as a
+        # heavier, bolder mark than the outlined document beside it, so the
+        # pair looked mismatched rather than like one icon set.
+        pen = QPen(colour)
+        pen.setWidthF(1.4)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
         p.drawRoundedRect(10, 5, 6, 11, 3, 3)
-        from PySide6.QtGui import QPen
-        arc = QPen(colour); arc.setWidthF(1.4); p.setPen(arc); p.setBrush(Qt.NoBrush)
         p.drawArc(7, 6, 12, 13, 200 * 16, 140 * 16)
-        p.setPen(QPen(colour, 1.4))
         p.drawLine(13, 19, 13, 21)
+
+
+# ══ attach — a real file, handed to a real tool ═════════════
+
+class _Attach(QWidget):
+    """A file picker, not an upload — nothing here talks to a server. Picking
+    a file writes its path into the input line, in the open, so what Mike
+    receives is exactly what you see: text he can act on with the read/write
+    and vision tools he already has, not a hidden attachment channel."""
+
+    picked = Signal(str)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(20, 26)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Attach a file")
+
+    def mousePressEvent(self, _e) -> None:
+        from PySide6.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(self, "Attach a file to hand to Mike")
+        if path:
+            self.picked.emit(path)
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(QColor(style.INK_MUTE))
+        pen.setWidthF(1.4)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        # a page with a folded corner — a file, not an ambiguous squiggle
+        body = QPainterPath()
+        body.moveTo(6.5, 5.0)
+        body.lineTo(11.5, 5.0)
+        body.lineTo(14.5, 8.0)
+        body.lineTo(14.5, 19.0)
+        body.quadTo(14.5, 20.0, 13.5, 20.0)
+        body.lineTo(7.5, 20.0)
+        body.quadTo(6.5, 20.0, 6.5, 19.0)
+        body.lineTo(6.5, 6.0)
+        p.drawPath(body)
+        fold = QPainterPath()
+        fold.moveTo(11.5, 5.0)
+        fold.lineTo(11.5, 7.0)
+        fold.quadTo(11.5, 8.0, 12.5, 8.0)
+        fold.lineTo(14.5, 8.0)
+        p.drawPath(fold)
 
 
 # ══ input bar — the anchor ═════════════════════════════════
@@ -88,8 +141,16 @@ class _InputBar(QFrame):
         super().__init__(parent)
         self.setObjectName("inputBar")
         row = QHBoxLayout(self)
-        row.setContentsMargins(16, 11, 12, 11)
+        # right margin clear of the frame's own 15px border-radius — at 16
+        # the hint label's corner still brushed the curve; needs real
+        # headroom, not just >radius, since the label's own height eats
+        # into the flat band a 15px-radius, ~35px-tall pill leaves.
+        row.setContentsMargins(16, 11, 22, 11)
         row.setSpacing(10)
+
+        self.attach = _Attach()
+        self.attach.picked.connect(self._on_file_picked)
+        row.addWidget(self.attach, 0, Qt.AlignVCenter)
 
         self.voice = _Voice()
         row.addWidget(self.voice, 0, Qt.AlignVCenter)
@@ -115,6 +176,13 @@ class _InputBar(QFrame):
         if text:
             self._field.clear()
             self.submitted.emit(text)
+
+    def _on_file_picked(self, path: str) -> None:
+        current = self._field.text()
+        mention = f"[{path}] "
+        self._field.setText(mention + current if current else mention)
+        self._field.setFocus()
+        self._field.setCursorPosition(len(mention))
 
     def set_enabled(self, enabled: bool) -> None:
         self._field.setEnabled(enabled)
@@ -148,18 +216,29 @@ class _Turn(QLabel):
         # Mike's answers and the questions recede.
         if self._who == "mike":
             colour, size, lh, prefix = style.INK, 16, 164, ""
+            # Mike's answers are the ones that carry real markdown — lists,
+            # code, emphasis — so only this side pays for parsing it.
+            body = markdown_lite.render(self._raw)
         else:
             colour, size, lh = style.INK_MUTE, 13, 150
             prefix = f'<span style="color:{style.accent()};">›</span>&nbsp;&nbsp;'
+            body = escape(self._raw).replace(chr(10), "<br>")
         self.setTextFormat(Qt.RichText)
+        # The conversation itself reads in serif — Mike's actual voice, and
+        # yours; code spans inside a reply stay on their own mono family
+        # (set directly by markdown_lite), which is the deliberate exception.
         self.setText(
-            f'<div style="color:{colour};font-family:{style.ui_family()};'
+            f'<div style="color:{colour};font-family:{style.serif_family()};'
             f'font-size:{size}px;line-height:{lh}%;letter-spacing:0.1px;">{prefix}'
-            f'{escape(self._raw).replace(chr(10), "<br>")}</div>'
+            f'{body}</div>'
         )
 
     def append_text(self, chunk: str) -> None:
         self._raw += chunk
+        self._render()
+
+    def set_text(self, text: str) -> None:
+        self._raw = text
         self._render()
 
 
@@ -280,9 +359,24 @@ class _Confirm(QFrame):
         super().__init__(parent)
         self.setObjectName("confirm")
         self.hide()
-        col = QVBoxLayout(self)
-        col.setContentsMargins(17, 15, 17, 15)
+
+        # A callout, not an alert box: a coloured bar marks the edge instead
+        # of a full outline running around the whole card — the same signal,
+        # read as a flag rather than a warning dialog boxed in on all sides.
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self._flag = QFrame()
+        self._flag.setObjectName("confirmFlag")
+        self._flag.setFixedWidth(4)
+        outer.addWidget(self._flag)
+
+        body_wrap = QWidget()
+        body_wrap.setStyleSheet("background:transparent;")
+        col = QVBoxLayout(body_wrap)
+        col.setContentsMargins(16, 15, 17, 15)
         col.setSpacing(11)
+        outer.addWidget(body_wrap, 1)
 
         head = QHBoxLayout(); head.setSpacing(9)
         self._dot = QLabel("●")
@@ -368,8 +462,8 @@ class _Confirm(QFrame):
             self._consequence.hide()
 
         # a matching accent on the block's edge
-        self.setProperty("danger", destructive)
-        self.style().unpolish(self); self.style().polish(self)
+        self._flag.setProperty("danger", destructive)
+        self._flag.style().unpolish(self._flag); self._flag.style().polish(self._flag)
 
         self.show()
         self.visibility_changed.emit()
@@ -390,179 +484,25 @@ class _ConversationFacade(QObject):
 
     def scroll_to_bottom(self) -> None:
         bar = self._scroll.verticalScrollBar()
-        QTimer.singleShot(0, lambda: bar.setValue(bar.maximum()))
+
+        def _apply() -> None:
+            # Deferred to the next event-loop tick so layout has settled
+            # before reading maximum(). If the panel is torn down in that
+            # gap — closing the window mid-stream, or quitting while a reply
+            # is still arriving — the C++ QScrollBar is already gone by the
+            # time this runs; shiboken6 raises RuntimeError on any access to
+            # it rather than leaving a dangling pointer. Reproduced directly
+            # via tests/test_lifecycle.py's window-disposal regression.
+            import shiboken6
+            if shiboken6.isValid(bar):
+                bar.setValue(bar.maximum())
+
+        QTimer.singleShot(0, _apply)
 
 
 class _ActivityFacade(QObject):
     stop_requested = Signal()
 
-
-# ══ settings / memory / personalisation ═══════════════════
-
-class _Swatch(QPushButton):
-    def __init__(self, name: str, colour: str, on_pick) -> None:
-        super().__init__()
-        self._name = name
-        self._colour = colour
-        self._on_pick = on_pick
-        self.setFixedSize(24, 24)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip(name.capitalize())
-        self.clicked.connect(lambda: on_pick(name))
-        self._selected = False
-
-    def set_selected(self, on: bool) -> None:
-        self._selected = on
-        self.update()
-
-    def paintEvent(self, _e) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(self._colour))
-        p.drawEllipse(4, 4, 16, 16)
-        if self._selected:
-            from PySide6.QtGui import QPen
-            pen = QPen(QColor(style.INK)); pen.setWidthF(1.5)
-            p.setPen(pen); p.setBrush(Qt.NoBrush)
-            p.drawEllipse(1, 1, 22, 22)
-
-
-class _SettingsView(QScrollArea):
-    closed = Signal()
-    accent_changed = Signal()
-
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self.setObjectName("settings")
-        self.setWidgetResizable(True)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setFrameShape(QFrame.NoFrame)
-        body = QWidget()
-        body.setStyleSheet("background:transparent;")
-        self._col = QVBoxLayout(body)
-        self._col.setContentsMargins(20, 8, 20, 16)
-        self._col.setSpacing(4)
-        self.setWidget(body)
-        self._swatches: list[_Swatch] = []
-
-    def reload(self) -> None:
-        while self._col.count():
-            item = self._col.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._swatches.clear()
-
-        top = QHBoxLayout()
-        title = QLabel("MIKE")
-        title.setFont(style.label(11))
-        title.setStyleSheet(f"color:{style.INK_MUTE};letter-spacing:2px;background:transparent;")
-        top.addWidget(title)
-        top.addStretch(1)
-        done = QPushButton("Done")
-        done.setObjectName("deny")
-        done.setCursor(Qt.PointingHandCursor)
-        done.clicked.connect(self.closed.emit)
-        top.addWidget(done)
-        self._col.addLayout(top)
-        self._col.addSpacing(6)
-
-        self._section("APPEARANCE", "Mike's colour")
-        row = QHBoxLayout(); row.setSpacing(10); row.setContentsMargins(0, 2, 0, 0)
-        current = self._current_accent_name()
-        for name, colour in style.accent_presets().items():
-            sw = _Swatch(name, colour, self._pick_accent)
-            sw.set_selected(name == current)
-            self._swatches.append(sw)
-            row.addWidget(sw)
-        row.addStretch(1)
-        holder = QWidget(); holder.setStyleSheet("background:transparent;"); holder.setLayout(row)
-        self._col.addWidget(holder)
-        self._col.addSpacing(14)
-
-        self._section("VOICE", self._voice_line())
-        self._col.addSpacing(14)
-        self._section("MODEL", self._model_line())
-        self._col.addSpacing(14)
-        self._section("MEMORY", self._memory_line(), action=("Forget all", self._forget_all))
-        self._col.addSpacing(14)
-        self._section("PRIVACY", "Everything Mike does stays on this Mac. "
-                      "No account, no cloud, nothing sent anywhere.")
-        self._col.addStretch(1)
-
-    def _section(self, label: str, detail: str, action=None) -> None:
-        lbl = QLabel(label)
-        lbl.setFont(style.label(9.5))
-        lbl.setStyleSheet(f"color:{style.INK_FAINT};letter-spacing:1.5px;background:transparent;")
-        self._col.addWidget(lbl)
-        roww = QHBoxLayout(); roww.setContentsMargins(0, 2, 0, 0)
-        text = QLabel(detail)
-        text.setWordWrap(True)
-        text.setFont(style.voice(13))
-        text.setStyleSheet(f"color:{style.INK_SOFT};background:transparent;")
-        roww.addWidget(text, 1)
-        if action:
-            btn = QPushButton(action[0])
-            btn.setObjectName("deny")
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.clicked.connect(action[1])
-            roww.addWidget(btn, 0, Qt.AlignTop)
-        holder = QWidget(); holder.setStyleSheet("background:transparent;"); holder.setLayout(roww)
-        self._col.addWidget(holder)
-
-    # data
-    def _current_accent_name(self) -> str:
-        try:
-            from config import preferences
-            return str(preferences.get("accent", "amber") or "amber").lower()
-        except Exception:
-            return "amber"
-
-    def _pick_accent(self, name: str) -> None:
-        try:
-            from config import preferences
-            preferences.set_value("accent", name)
-        except Exception:
-            pass
-        for sw in self._swatches:
-            sw.set_selected(sw._name == name)
-        self.accent_changed.emit()
-
-    def _voice_line(self) -> str:
-        try:
-            from config import preferences
-            p = str(preferences.get("voice_provider", "native")).lower()
-            if p == "qwen":
-                speaker = str(preferences.get("voice_qwen_speaker", "Ryan"))
-                return f"{speaker} — a natural neural voice, running locally."
-        except Exception:
-            pass
-        return "Samantha — the built-in system voice. Always available."
-
-    def _model_line(self) -> str:
-        try:
-            from config.ollama import OLLAMA_CHAT_MODEL
-            return f"Recommended for this Mac. Running {OLLAMA_CHAT_MODEL}, entirely on-device."
-        except Exception:
-            return "Running a local model, entirely on-device."
-
-    def _memory_line(self) -> str:
-        try:
-            from brain import memory_store
-            n = len(memory_store.all_memories(limit=500))
-            if n == 0:
-                return "Nothing kept yet. Mike remembers only what's worth keeping."
-            return f"{n} thing{'s' if n != 1 else ''} kept — only what's worth remembering."
-        except Exception:
-            return "Mike remembers only what's worth keeping, and you control it."
-
-    def _forget_all(self) -> None:
-        try:
-            from brain import memory_store
-            memory_store.forget(query="everything")
-        except Exception:
-            pass
-        self.reload()
 
 
 # ══ the panel ══════════════════════════════════════════════
@@ -572,6 +512,9 @@ class MikePanel(QWidget):
     #: ambient signal (a menu-bar notification) when something happens while
     #: the panel is hidden.
     state_changed = Signal(str)
+    #: The "⋯" button asked for Home — Mike's own settings/memory/voice
+    #: window, not a drawer bolted onto this floating panel.
+    open_home_requested = Signal()
 
     def __init__(self, settings_hooks: dict | None = None) -> None:
         super().__init__()
@@ -623,7 +566,7 @@ class MikePanel(QWidget):
         self._menu_btn.setObjectName("menu")
         self._menu_btn.setCursor(Qt.PointingHandCursor)
         self._menu_btn.setFixedSize(28, 24)
-        self._menu_btn.clicked.connect(self._toggle_settings)
+        self._menu_btn.clicked.connect(self.open_home_requested.emit)
         hb.addWidget(self._menu_btn, 0, Qt.AlignVCenter)
         outer.addWidget(header)
 
@@ -647,15 +590,6 @@ class MikePanel(QWidget):
         self._scroll.setWidget(stage)
         outer.addWidget(self._scroll, 1)
 
-        # the settings / memory / personalisation surface, summoned over the
-        # stage rather than living as a separate window — everything about Mike
-        # is reached from Mike, not from a menu bar.
-        self._settings_view = _SettingsView()
-        self._settings_view.closed.connect(self.close_overlays)
-        self._settings_view.accent_changed.connect(self._restyle)
-        self._settings_view.hide()
-        outer.addWidget(self._settings_view, 1)
-
         self.conversation = _ConversationFacade(self._scroll)
 
         # confirmation slot (inline, above the input)
@@ -676,12 +610,22 @@ class MikePanel(QWidget):
         self.setStyleSheet(_build_stylesheet())
         self._show_resting()
 
-    def _restyle(self) -> None:
-        """Re-apply styles so a changed accent flows through the whole panel
-        live — the presence mark already reads the accent on every paint."""
+    def restyle(self) -> None:
+        """Re-apply styles so a changed accent, or a changed theme, flows
+        through the whole panel live. The chrome is QSS, so re-setting the
+        stylesheet is enough for that; the mark and mic icon read colour
+        fresh on every paint. What isn't automatic is text already baked
+        into rich-text HTML — every turn on the stage rendered its colours
+        into a string the moment it appeared, so each one is asked to render
+        itself again against whatever the palette now is."""
         self.setStyleSheet(_build_stylesheet())
         self.mark.update()
         self.input.voice.update()
+        for i in range(self._stage.count()):
+            w = self._stage.itemAt(i).widget()
+            if w is not None and hasattr(w, "_render"):
+                w._render()
+        self.update()
 
     # ── resting composition ───────────────────────────────
     _INTRO = (
@@ -769,11 +713,27 @@ class MikePanel(QWidget):
                 + conf + self.INPUT_H)
 
     def _fit(self) -> None:
-        """Ask the top-level window to match the content height."""
-        win = self.window()
-        if win is not None and win is not self:
-            h = self.desired_height()
-            win.setFixedHeight(h)
+        """Ask the top-level window to match the content height.
+
+        Reached two ways: deferred (QTimer.singleShot(0, self._fit), which
+        PySide6 already skips automatically if this panel is gone by then)
+        and synchronously from paintEvent, which has no such protection —
+        Qt can still be mid-repaint on a widget whose top-level window has
+        started tearing down (window.deleteLater() cascades through children
+        in an order Qt controls, not this code). self.window() walking up
+        into that ancestor is what actually raised "already deleted";
+        nothing here is worth doing once that's true.
+        """
+        import shiboken6
+        if not shiboken6.isValid(self):
+            return
+        try:
+            win = self.window()
+            if win is not None and win is not self and shiboken6.isValid(win):
+                h = self.desired_height()
+                win.setFixedHeight(h)
+        except RuntimeError:
+            pass
 
     # ── column helpers ────────────────────────────────────
     def _insert(self, widget: QWidget) -> None:
@@ -820,6 +780,17 @@ class MikePanel(QWidget):
             self._thinking.deleteLater()
             self._thinking = None
 
+    def update_thinking_elapsed(self, seconds: float) -> None:
+        """A tool call that's all structured output — no prose, no partial
+        file content — gives the model nothing to stream, so a genuinely
+        slow local turn (a few minutes, writing a whole file in one call) and
+        a stuck one look identical: a static "Thinking…" for as long as
+        either lasts. Below ~6s this would just flicker on ordinary turns, so
+        it only kicks in once a wait is actually long enough to look wrong."""
+        if self._thinking is None or seconds < 6:
+            return
+        self._thinking.set_text(f"Thinking… still working ({int(seconds)}s)")
+
     def set_state(self, state: str) -> None:
         self._state = state
         self.mark.set_state(state)
@@ -834,32 +805,6 @@ class MikePanel(QWidget):
 
     def window(self):  # noqa: A003
         return super().window()
-
-    # overlays (settings / memory / personalisation) — secondary, summoned
-    def _toggle_settings(self) -> None:
-        if self.showing_overlay():
-            self.close_overlays()
-        else:
-            self._open_settings()
-
-    def _open_settings(self) -> None:
-        self._overlay_open = True
-        self._settings_view.reload()
-        self._scroll.hide()
-        self.confirm.hide()
-        self._settings_view.show()
-        win = self.window()
-        if win is not None and win is not self:
-            win.setFixedHeight(self.CAP_HEIGHT)
-
-    def showing_overlay(self) -> bool:
-        return getattr(self, "_overlay_open", False)
-
-    def close_overlays(self) -> None:
-        self._overlay_open = False
-        self._settings_view.hide()
-        self._scroll.show()
-        QTimer.singleShot(0, self._fit)
 
     def clear(self) -> None:
         while self._stage.count() > 1:
@@ -934,44 +879,49 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: tran
 
 QFrame#inputBar {{
     background: {style.GROUND_RAISED};
-    border: 1px solid {style.HAIRLINE};
-    border-radius: 12px;
+    border: 1px solid rgba(255,255,255,18);
+    border-radius: 15px;
 }}
 QFrame#ledger {{
     background: {style.GROUND_SUNK};
-    border: 1px solid {style.HAIRLINE};
-    border-radius: 10px;
+    border: none;
+    border-radius: 14px;
 }}
 QFrame#confirm {{
     background: {style.GROUND_RAISED};
-    border: 1px solid {style.WARN};
-    border-radius: 12px;
+    border: none;
+    border-radius: 14px;
 }}
-QFrame#confirm[danger="true"] {{
-    border: 1px solid {style.STOP};
+QFrame#confirmFlag {{
+    background: {style.WARN};
+    border-top-left-radius: 14px;
+    border-bottom-left-radius: 14px;
+}}
+QFrame#confirmFlag[danger="true"] {{
+    background: {style.STOP};
 }}
 QPushButton#allow_danger {{
     background: transparent; color: {style.STOP};
-    border: 1px solid {style.STOP}; border-radius: 8px;
+    border: 1px solid {style.STOP}; border-radius: 9px;
     padding: 7px 18px; font-size: 13px; font-weight: 600;
 }}
 QPushButton#allow_danger:hover {{
-    background: {style.STOP}; color: #17140F;
+    background: {style.STOP}; color: {style.contrast_on(style.STOP)};
 }}
 QPushButton#stop {{
     background: transparent; color: {style.INK_MUTE};
-    border: 1px solid {style.HAIRLINE}; border-radius: 8px;
+    border: 1px solid rgba(255,255,255,18); border-radius: 9px;
     padding: 4px 12px; font-size: 11px;
 }}
 QPushButton#stop:hover {{ color: {style.STOP}; border-color: {style.STOP}; }}
 QPushButton#allow {{
-    background: {style.accent()}; color: #17140F;
-    border: none; border-radius: 8px; padding: 7px 18px;
+    background: {style.accent()}; color: {style.contrast_on(style.accent())};
+    border: none; border-radius: 9px; padding: 7px 18px;
     font-size: 13px; font-weight: 600;
 }}
 QPushButton#deny {{
     background: transparent; color: {style.INK_SOFT};
-    border: 1px solid {style.HAIRLINE}; border-radius: 8px;
+    border: 1px solid rgba(255,255,255,18); border-radius: 9px;
     padding: 7px 16px; font-size: 13px;
 }}
 QPushButton#deny:hover {{ color: {style.INK}; border-color: {style.INK_MUTE}; }}
