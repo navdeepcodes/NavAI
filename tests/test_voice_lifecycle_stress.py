@@ -46,6 +46,42 @@ def _fresh_window():
     return MikeWindow()
 
 
+def _dispose(window) -> None:
+    """Tear down and actually destroy a real top-level window before the
+    test that created it returns.
+
+    This file's whole premise is "does the tenth cycle behave like the
+    first" — which means it creates far more real MikeWindow instances than
+    test_lifecycle.py does, and left to Python's own refcounting they piled
+    up undeleted across the process the same way: Python's cyclic GC swept a
+    batch of them mid-bytecode, on whatever thread crossed the collection
+    threshold, and ~QMainWindow's destructor closing a live NSWindow outside
+    Qt's own deferred-delete flow crashed AppKit's window-ordering code
+    (SIGTRAP in _NSWMOrderWindow) — see Python-2026-09-16-202454.ips /
+    -202317.ips, both this file, neither anywhere near the voice code the
+    failing test's name suggested. See test_lifecycle.py's _dispose for the
+    same fix, applied here for the same reason.
+    """
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+
+    import shiboken6
+
+    if not getattr(window, "_torn_down", False):
+        window._teardown()
+
+    window.hide()
+    window.deleteLater()
+
+    app = QApplication.instance()
+    if app is not None:
+        for _ in range(2):
+            if not shiboken6.isValid(window):
+                break
+            app.sendPostedEvents(window, QEvent.DeferredDelete)
+            app.processEvents()
+
+
 # ══ repeated startup and shutdown ══════════════════════════
 
 def test_five_startup_shutdown_cycles_leave_nothing_behind():
@@ -57,10 +93,19 @@ def test_five_startup_shutdown_cycles_leave_nothing_behind():
     from ide import manager as ide_manager
 
     before = threading.active_count()
+    warmup_threads = []
 
     for cycle in range(5):
         window = _fresh_window()
         window.show()
+
+        # Each CoreRuntime fires one background thread to warm Ollama's
+        # prompt cache (see CoreRuntime._warmup_thread) — real, bounded
+        # (90s) work against a real network call, not instantly finished.
+        # Waited for explicitly below rather than either ignored (which
+        # would hide a genuine leak elsewhere behind a false failure here)
+        # or slept for blindly.
+        warmup_threads.append(window.controller._runtime._warmup_thread)
 
         assert window.hotkey._registered, f"cycle {cycle}: hotkey did not register"
         assert ide_manager._started, f"cycle {cycle}: IDE bridge did not start"
@@ -72,6 +117,12 @@ def test_five_startup_shutdown_cycles_leave_nothing_behind():
         assert not ide_manager._started, f"cycle {cycle}: IDE bridge left running"
         assert window.controller._thread is None, f"cycle {cycle}: thread orphaned"
         assert not window.controller._retired_threads, f"cycle {cycle}: retired thread kept"
+
+        _dispose(window)
+
+    for t in warmup_threads:
+        t.join(timeout=95.0)
+        assert not t.is_alive(), "a brain warm-up thread outlived its 90s request timeout"
 
     # Qt keeps a few internal threads; the check is that the count did not
     # climb with the cycles.
@@ -88,6 +139,7 @@ def test_teardown_is_safe_to_repeat_many_times():
     for _ in range(5):
         window._teardown()
     assert window._torn_down
+    _dispose(window)
 
 
 def test_hide_and_show_repeatedly_keeps_every_service_alive():
@@ -106,7 +158,7 @@ def test_hide_and_show_repeatedly_keeps_every_service_alive():
         assert ide_manager._started
         assert window.tray.isVisible()
     finally:
-        window._teardown()
+        _dispose(window)
 
 
 # ══ wake word ══════════════════════════════════════════════
@@ -408,7 +460,7 @@ def test_the_window_survives_a_service_that_fails_to_start():
         assert window.isEnabled()
         assert window.controller is not None, "the controller must still exist"
     finally:
-        window._teardown()
+        _dispose(window)
 
 
 def test_a_failing_hotkey_registration_does_not_prevent_mike_from_opening():
@@ -436,4 +488,4 @@ def test_a_failing_hotkey_registration_does_not_prevent_mike_from_opening():
         assert window.controller is not None
         assert window.tray.isVisible(), "the tray must still be there to reopen Mike"
     finally:
-        window._teardown()
+        _dispose(window)

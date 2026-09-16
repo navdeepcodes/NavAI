@@ -55,6 +55,7 @@ VOICE = os.environ.get("MIKE_QWEN_TTS_VOICE", "Ryan")
 INSTRUCT = os.environ.get("MIKE_QWEN_TTS_INSTRUCT", "").strip()
 
 CHUNK_SECONDS = float(os.environ.get("MIKE_QWEN_TTS_CHUNK", "0.5"))
+SPEED = float(os.environ.get("MIKE_QWEN_TTS_SPEED", "1.0"))
 SAMPLE_RATE = 24000
 
 # Measured: the model emits roughly 100 codec tokens per second of audio.
@@ -192,6 +193,7 @@ def _generate(model, mx, np, workdir: str, request_id: int, text: str,
         # ceiling so the two can never drift apart.
         options = {"text": text, "voice": VOICE, "verbose": False,
                    "stream": True, "streaming_interval": CHUNK_SECONDS,
+                   "speed": SPEED,
                    "max_tokens": int(limit * TOKENS_PER_SECOND * 1.2)}
         if INSTRUCT:
             options["instruct"] = INSTRUCT

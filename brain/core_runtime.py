@@ -164,6 +164,9 @@ Reserve write_file for creating a new file or deliberately replacing an entire o
 it overwrites everything, so anything you don't re-emit is lost.
 - If an edit reports that the text wasn't found or matched several places, nothing was \
 changed. Read that part of the file again and retry with more surrounding context.
+- create_file/write_file/edit_file only touch disk, not any editor. If the user wants to see \
+the result or asked to work "in" the editor, follow with ide_open_file — if it reports no \
+editor connected, say so rather than assuming the file is visible somewhere.
 - To understand a project you haven't seen, start with project_overview, then \
 project_tree or search_code. Don't read the whole repository.
 - search_code searches inside files and gives you file:line:text. search_files only \
@@ -249,6 +252,63 @@ class CoreRuntime:
         self._core = MikeCore(host=OLLAMA_HOST, summary_model=OLLAMA_SUMMARY_MODEL)
 
         logger.info("CoreRuntime ready (model=%s).", OLLAMA_MODEL)
+
+        # Measured directly (see _build_messages): the system prompt plus 44
+        # tool schemas is ~7,600 tokens, and Ollama has nothing cached for a
+        # freshly launched process, so the very first real message pays a
+        # ~49s cold prefill before Mike does anything. Ollama's cache keys
+        # off the longest shared prompt prefix, not exact message equality,
+        # so any short completion using this same system prompt and tools
+        # warms that prefix — paid once here, in the background, while the
+        # user is still reading the greeting, instead of on their first ask.
+        #
+        # Kept on self, not fire-and-forget: a daemon thread doesn't block
+        # process exit, but "doesn't block exit" and "isn't a leaked, untracked
+        # background thread" are different claims. Nothing else in the runtime
+        # could ever answer "is a warm-up still in flight" without this.
+        self._warmup_thread = threading.Thread(
+            target=self._warm_up_brain, daemon=True
+        )
+        self._warmup_thread.start()
+
+    def _warm_up_brain(self) -> None:
+        # A dedicated client, not self._brain's shared one: that one has no
+        # request timeout by design, because a real generation can validly
+        # run for minutes on this hardware (see the tok/s notes in
+        # config/ollama.py) and cutting it off would sever a real answer.
+        # Warm-up has no such excuse — if Ollama is unreachable or wedged,
+        # this call must give up, not sit blocked forever. Reproduced
+        # directly: five CoreRuntimes constructed back-to-back (each
+        # MikeWindow build in tests/test_voice_lifecycle_stress.py) left
+        # five threads still parked in this call with no bound on it at all.
+        try:
+            import ollama as ollama_module
+
+            started = datetime.now()
+            prompt = SYSTEM_PROMPT.replace(
+                "{date}", started.strftime("%A, %B %-d, %Y")
+            )
+            messages = [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": "(warm-up ping — reply with one word.)"},
+            ]
+            client = ollama_module.Client(host=OLLAMA_HOST, timeout=90.0)
+            client.chat(
+                model=OLLAMA_MODEL,
+                messages=messages,
+                tools=OLLAMA_TOOLS,
+                think=False,
+                options={"num_predict": 8},
+            )
+            logger.info(
+                "Brain warm-up finished in %.1fs.",
+                (datetime.now() - started).total_seconds(),
+            )
+        except Exception:
+            logger.exception(
+                "Brain warm-up failed; the first real message will pay the "
+                "cold-start prefill cost instead."
+            )
 
     # =====================================================
     # Startup

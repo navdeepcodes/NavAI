@@ -145,8 +145,18 @@ class _MisbehavingProvider:
 
     def capabilities(self):
         from brain.providers.base import Capabilities
+        # max_input_tokens explicit rather than the class default (4096):
+        # these tests exercise error/retry handling, not context budgeting,
+        # and 4096 leaves so little room that Mike's real system prompt
+        # alone can trip MINIMUM_TOOLS_OFFERED and refuse the request before
+        # the behaviour under test ever runs — coupling this test's result
+        # to the exact byte-count of the prompt on any given day. The
+        # dedicated budget-trimming tests already cover that edge deliberately
+        # with their own small, explicit limits (see max_input_tokens=800/2500
+        # above); this one just needs enough room to reach `stream()`.
         return self._caps or Capabilities(
-            model="misbehaving", provider="test", declared_tools=True
+            model="misbehaving", provider="test", declared_tools=True,
+            max_input_tokens=8192,
         )
 
     def stream(self, messages, tools=None, *, cancel=None):
@@ -205,6 +215,93 @@ def test_unreachable_brain_reports_instead_of_raising():
     text = "".join(p for k, p in events if k == "token")
     assert "couldn't reach" in text.lower()
     print("PASS: an unreachable brain produces a readable message")
+
+
+def test_the_default_client_has_a_bounded_read_timeout():
+    """Narrower companion to test_a_wedged_backend_is_reported_not_hung_forever,
+    which proves the *mechanism* works but deliberately swaps in its own
+    short-timeout client to keep the test itself fast — so it would still
+    pass even if OllamaProvider.__init__ went back to ollama-python's real
+    default of timeout=None. This checks the constructor's own client
+    directly: unbounded is exactly the config that let a real request block
+    a thread for 59+ seconds with no way to recover."""
+    from brain.providers.ollama_provider import OllamaProvider
+    from config.ollama import OLLAMA_HOST
+
+    provider = OllamaProvider(model="x", host=OLLAMA_HOST)
+    timeout = provider._client._client.timeout
+    assert timeout.read is not None, (
+        "OllamaProvider's client has no read timeout — a wedged Ollama "
+        "would block the calling thread forever, unrecoverably"
+    )
+    assert timeout.read <= 300, f"read timeout of {timeout.read}s is unreasonably long"
+    print(f"PASS: default client has a {timeout.read}s read timeout, not None")
+
+
+def test_a_wedged_backend_is_reported_not_hung_forever():
+    """The real bug, reproduced directly: ollama-python's own client default
+    is timeout=None — no bound at all — so a backend that accepts the
+    connection and then never answers blocks the calling thread on a raw
+    socket read permanently. Nothing above this layer can recover from that;
+    cancel_event is only checked between chunks, and a hang before the first
+    chunk never reaches that check. tests/test_safety_audit.py's
+    test_a_destructive_action_with_no_confirm_callback_does_not_run hit
+    exactly this against the real Ollama server: a 59s wait with no request
+    timeout configured at all, one HTTP 500 away from hanging for good.
+
+    A real socket server here, not a mock — accept the connection and never
+    write a byte, which is the one failure mode a mock can't stand in for:
+    it's specifically about what happens at the transport layer before any
+    application-level response exists to fake.
+    """
+    import socket
+    import threading
+    import time
+
+    from brain.providers.ollama_provider import OllamaProvider
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    server.listen(1)
+    stop = threading.Event()
+
+    def accept_and_say_nothing():
+        server.settimeout(5.0)
+        try:
+            conn, _ = server.accept()
+            stop.wait(5.0)
+            conn.close()
+        except OSError:
+            pass
+
+    acceptor = threading.Thread(target=accept_and_say_nothing, daemon=True)
+    acceptor.start()
+
+    provider = OllamaProvider(model="wedged", host=f"http://127.0.0.1:{port}")
+    # The real 180s production timeout would make this test itself hang for
+    # three minutes to prove the fix — reconfigured here to a tight bound so
+    # the test proves the *mechanism* (a hang becomes a clean, bounded error)
+    # in about a second, not the exact production number.
+    import httpx
+    provider._client = __import__("ollama").Client(
+        host=f"http://127.0.0.1:{port}",
+        timeout=httpx.Timeout(connect=2.0, read=1.0, write=2.0, pool=2.0),
+    )
+
+    started = time.monotonic()
+    events = list(provider.stream([{"role": "user", "content": "hi"}]))
+    elapsed = time.monotonic() - started
+    stop.set()
+    server.close()
+
+    assert elapsed < 10.0, f"stream() took {elapsed:.1f}s — the timeout did not bound it"
+    kinds = {e.kind for e in events}
+    assert kinds == {"error"}, f"expected a clean error event, got {kinds}"
+    error = events[0].error
+    assert error.kind == "timeout", f"expected kind='timeout', got {error.kind!r}: {error.message}"
+    assert error.retry_safe, "a timeout is a transient condition — it must be retried, not fatal"
+    print(f"PASS: a wedged backend surfaced as a clean timeout in {elapsed:.1f}s, not a hang")
 
 
 def test_a_brain_without_tool_support_is_never_handed_tools():
@@ -627,7 +724,13 @@ def test_recoverable_model_errors_are_retried_once_before_giving_up():
             self.attempts = 0
 
         def capabilities(self):
-            return Capabilities(model="flaky", provider="test", declared_tools=True)
+            # max_input_tokens explicit: this test is about retry behaviour,
+            # not context budgeting — see the comment on _MisbehavingProvider
+            # above for why the 4096 class default is the wrong choice here.
+            return Capabilities(
+                model="flaky", provider="test", declared_tools=True,
+                max_input_tokens=8192,
+            )
 
         def stream(self, messages, tools=None, *, cancel=None):
             self.attempts += 1
@@ -672,7 +775,10 @@ def test_unrecoverable_errors_are_not_retried_forever():
             self.attempts = 0
 
         def capabilities(self):
-            return Capabilities(model="dead", provider="test", declared_tools=True)
+            return Capabilities(
+                model="dead", provider="test", declared_tools=True,
+                max_input_tokens=8192,
+            )
 
         def stream(self, messages, tools=None, *, cancel=None):
             self.attempts += 1
@@ -894,7 +1000,10 @@ def test_a_parse_failure_is_retried_even_after_a_preamble_sentence():
             self.attempts = 0
 
         def capabilities(self):
-            return Capabilities(model="chatty", provider="test", declared_tools=True)
+            return Capabilities(
+                model="chatty", provider="test", declared_tools=True,
+                max_input_tokens=8192,
+            )
 
         def stream(self, messages, tools=None, *, cancel=None):
             self.attempts += 1
@@ -949,7 +1058,10 @@ def test_a_truncated_turn_with_real_output_is_still_not_retried():
             self.attempts = 0
 
         def capabilities(self):
-            return Capabilities(model="truncating", provider="test", declared_tools=True)
+            return Capabilities(
+                model="truncating", provider="test", declared_tools=True,
+                max_input_tokens=8192,
+            )
 
         def stream(self, messages, tools=None, *, cancel=None):
             self.attempts += 1
@@ -988,7 +1100,10 @@ def test_a_parse_failure_still_gives_up_after_the_retry_budget():
             self.attempts = 0
 
         def capabilities(self):
-            return Capabilities(model="garbled", provider="test", declared_tools=True)
+            return Capabilities(
+                model="garbled", provider="test", declared_tools=True,
+                max_input_tokens=8192,
+            )
 
         def stream(self, messages, tools=None, *, cancel=None):
             self.attempts += 1

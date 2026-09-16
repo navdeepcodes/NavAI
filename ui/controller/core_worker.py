@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 
 from PySide6.QtCore import QObject, Signal
@@ -13,6 +14,7 @@ class CoreRuntimeWorker(QObject):
     token = Signal(str)
     tool_start = Signal(str)
     tool_end = Signal(str)
+    heartbeat = Signal(float)
     finished = Signal()
     error = Signal(str)
     confirmation_needed = Signal(str)
@@ -38,6 +40,23 @@ class CoreRuntimeWorker(QObject):
 
     def run(self) -> None:
 
+        # process_streaming() blocks this thread on Ollama's HTTP stream, and
+        # when a turn is a single large tool call (write a whole file, no
+        # leading prose) there is nothing to stream until the model finishes
+        # the entire call — the model may genuinely be working for minutes on
+        # this hardware with no event to emit in between. A plain "Thinking…"
+        # is then indistinguishable from a hang. This ticks independently of
+        # that blocked loop so the UI has something to show either way.
+        stop_heartbeat = threading.Event()
+
+        def _tick() -> None:
+            started = time.monotonic()
+            while not stop_heartbeat.wait(1.0):
+                self.heartbeat.emit(time.monotonic() - started)
+
+        watchdog = threading.Thread(target=_tick, daemon=True)
+        watchdog.start()
+
         try:
 
             for event_type, payload in self._runtime.process_streaming(
@@ -61,6 +80,9 @@ class CoreRuntimeWorker(QObject):
             self.error.emit(
                 f"{type(exc).__name__}: {exc}"
             )
+
+        finally:
+            stop_heartbeat.set()
 
     # =====================================================
 

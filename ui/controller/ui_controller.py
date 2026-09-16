@@ -44,6 +44,11 @@ class UIController(QObject):
         self._speaker = Speaker()
         self._response_text = ""
         self._spoken_up_to = 0
+        # See _offer_sentence: the first sentence of a turn is held back
+        # rather than spoken immediately, so TTS generation gets a lead on
+        # LLM generation instead of racing it from a standing start.
+        self._held_first_sentence: str | None = None
+        self._turn_sentence_count = 0
         self._speech_pump_timer = QTimer()
         self._speech_pump_timer.setInterval(100)
         self._speech_pump_timer.timeout.connect(self._pump_speech)
@@ -132,6 +137,8 @@ class UIController(QObject):
         self._stream_bubble = None
         self._action_card = None
         self._response_text = ""
+        self._held_first_sentence = None
+        self._turn_sentence_count = 0
         self._speaker.stop()
         # A new turn is the right moment to give the preferred voice another
         # go. Retrying mid-reply turns one failure into a stutter of them;
@@ -157,6 +164,7 @@ class UIController(QObject):
         self._worker.token.connect(self._on_token)
         self._worker.tool_start.connect(self._on_tool_start)
         self._worker.tool_end.connect(self._on_tool_end)
+        self._worker.heartbeat.connect(self._on_heartbeat)
         self._worker.finished.connect(self._on_finished)
         self._worker.error.connect(self._on_error)
         self._worker.confirmation_needed.connect(
@@ -167,6 +175,9 @@ class UIController(QObject):
         self._worker.error.connect(self._cleanup)
 
         self._thread.start()
+
+    def _on_heartbeat(self, elapsed: float) -> None:
+        self._page.update_thinking_elapsed(elapsed)
 
     def _on_token(self, text: str) -> None:
 
@@ -205,8 +216,37 @@ class UIController(QObject):
         if len(parts) > 1:
             for sentence in parts[:-1]:
                 if sentence.strip():
-                    self._speaker.speak_sentence(sentence)
+                    self._offer_sentence(sentence)
             self._spoken_up_to = len(self._response_text) - len(parts[-1])
+
+    def _offer_sentence(self, sentence: str) -> None:
+        """Hands a completed sentence to the speaker — except the very first
+        one of a turn, which is held back until a second is ready.
+
+        Measured live: LLM generation on this machine produces one sentence
+        roughly every 5s, while a short sentence plays in about 3s. Speaking
+        the instant each sentence completes means every later boundary is a
+        multi-second silence waiting on the next one — "gap at every
+        punctuation," reported directly against this build. Qwen TTS
+        generation itself runs 2.6-2.8x real time once it has a lead (see
+        the jitter-buffer note above QwenVoice) — giving it that lead by
+        holding the first sentence lets generation get ahead of playback for
+        the rest of the reply, instead of racing it from a standing start
+        at every single sentence.
+
+        Only ever the first sentence, and only until the second one exists
+        or the reply ends — _on_finished flushes it either way, so a
+        one-sentence reply is never delayed waiting for a sentence that
+        was never coming.
+        """
+        self._turn_sentence_count += 1
+        if self._turn_sentence_count == 1:
+            self._held_first_sentence = sentence
+            return
+        if self._held_first_sentence is not None:
+            self._speaker.speak_sentence(self._held_first_sentence)
+            self._held_first_sentence = None
+        self._speaker.speak_sentence(sentence)
 
     def _pump_speech(self) -> None:
         self._speaker.pump()
@@ -327,6 +367,15 @@ class UIController(QObject):
             if self._floating and self._floating.isVisible():
                 self._floating.show_tool_done(label or status[:40], success=not is_error)
 
+        # The agent loop goes straight from this tool's result into the next
+        # LLM call with no event of its own to mark it — without this, a
+        # completed action card just sits there for however long that next
+        # call takes, which for a large single tool call can be minutes of a
+        # panel that looks finished when it isn't. hide_thinking() at the
+        # start of the next tool_start (or _on_token) clears this the moment
+        # there's something real to show instead.
+        self._page.show_thinking()
+
     def _finalize_retired_activity(self, row_id: int, status: str) -> None:
         """
         Same bookkeeping as _on_tool_end, for a tool_start that already fired
@@ -355,10 +404,19 @@ class UIController(QObject):
 
         self._page.hide_thinking()
 
+        if self._held_first_sentence is not None:
+            # Either the only sentence in a short reply, or the second one
+            # never arrived before the reply ended — say it now rather than
+            # holding it forever. Spoken before the remainder to keep order.
+            if self._speech_allowed():
+                self._speaker.speak_sentence(self._held_first_sentence)
+            self._held_first_sentence = None
+
         remainder = self._response_text[self._spoken_up_to:].strip()
         if remainder and self._speech_allowed():
             self._speaker.speak_sentence(remainder)
         self._speaker.finish_streaming()
+        self._turn_sentence_count = 0
 
         if (self._speech_allowed()
                 and not self._speech_pump_timer.isActive()
@@ -602,6 +660,16 @@ class UIController(QObject):
         # whatever comes next.
         pending_row = self._activity_row
 
+        # Deliberately unconditional: not every one of these is necessarily
+        # connected for a given worker, so disconnecting one that isn't logs
+        # "libpyside: Failed to disconnect ... from signal ..." — a
+        # RuntimeWarning from the binding layer, not a raised exception, and
+        # harmless. It fires alongside the TypeError already caught below,
+        # for the same already-anticipated case (nothing was connected to
+        # disconnect); it does not mean a connection was left dangling. Seen
+        # loudest in test_activity_finalization.py, where a FakeWorker is
+        # assigned straight to self._worker without ever calling .connect()
+        # on it, so every disconnect here hits that case at once.
         for signal, slot in (
             (old_worker.token, self._on_token),
             (old_worker.tool_start, self._on_tool_start),
@@ -662,11 +730,22 @@ class UIController(QObject):
         with no new message following it.
         """
 
-        if self._worker is None:
+        # Reproduced directly: the LLM turn finishes and _cleanup() clears
+        # self._worker well before a multi-sentence reply finishes speaking
+        # — TTS for five sentences ran another 10+ seconds after generation
+        # was done. Gating the whole method on "is a worker running" made
+        # Stop a no-op for that entire window: self._speaker.stop() never
+        # ran, the Stop button stayed lit, and the panel stayed stuck on
+        # "Speaking" until playback finished on its own. The Stop button is
+        # shown whenever state is speaking/thinking/working/responding
+        # (see MikePanel.set_state) — cancellation has to cover the same
+        # states, not just "a worker object still exists".
+        if self._worker is None and not self._speaker.is_speaking():
             return
 
         self._retire_active_worker()
 
+        self._held_first_sentence = None
         self._speaker.stop()
         self._speech_pump_timer.stop()
         self._page.hide_thinking()
@@ -715,6 +794,7 @@ class UIController(QObject):
 
         self._speaker.stop()
         self._wake.stop()
+        self._voice.shutdown()
 
         if self._worker is not None:
             self._worker.cancel()

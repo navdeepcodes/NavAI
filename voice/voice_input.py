@@ -108,3 +108,24 @@ class VoiceInputManager(QObject):
         self._state = "idle"
         self.state_changed.emit("idle")
         self.error.emit(f"Transcription failed: {message}")
+
+    def shutdown(self) -> None:
+        """Stop everything that could still fire after the app starts
+        tearing down — a real, live hazard: _poll_timer has no Qt parent
+        (constructed as plain QTimer(), not QTimer(self)), so app.py's
+        teardown sweep of self.findChildren(QTimer) never reaches it, and
+        UIController.shutdown() stopped every other voice service but never
+        called into this one. A recording left running at quit keeps polling
+        every 100ms during the app's own shutdown sequence, and an auto-stop
+        firing in that window would call into _stop_and_transcribe() — which
+        starts a *new* recognizer thread — while the rest of Mike is already
+        going down.
+
+        Deliberately calls recorder.stop() and returns, rather than
+        _stop_and_transcribe(): shutdown discards whatever was being said,
+        it doesn't transcribe it.
+        """
+        self._poll_timer.stop()
+        if self._state == "recording":
+            self._recorder.stop()
+        self._state = "idle"

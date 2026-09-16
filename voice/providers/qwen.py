@@ -135,6 +135,11 @@ class QwenVoice(VoiceProvider):
             instruct if instruct is not None
             else self._preference("voice_qwen_instruct", "")
         )
+        # Reported live as breaking up right at sentence boundaries and
+        # wanting it faster — 1.1 is the model's own speed knob (native to
+        # generation, not a resample after the fact), asked for directly as
+        # "increase the speed by 0.1x".
+        self._speed = float(self._preference("voice_qwen_speed", "1.1"))
         self._chunk_seconds = chunk_seconds
 
         self._proc: subprocess.Popen | None = None
@@ -210,6 +215,7 @@ class QwenVoice(VoiceProvider):
             env["MIKE_QWEN_TTS_VOICE"] = self._voice
             env["MIKE_QWEN_TTS_INSTRUCT"] = self._instruct
             env["MIKE_QWEN_TTS_CHUNK"] = str(self._chunk_seconds)
+            env["MIKE_QWEN_TTS_SPEED"] = str(self._speed)
             worker = Path(__file__).parent / "qwen_worker.py"
 
             try:
@@ -594,7 +600,19 @@ class QwenVoice(VoiceProvider):
             return paths[0]
 
     def _play_file(self, path: str | None) -> None:
-        """Play one file, watching for a stop the whole time it plays."""
+        """Play one file, watching for a stop the whole time it plays.
+
+        Tried a shared sounddevice/PortAudio stream here instead of a fresh
+        `afplay` per file, to remove the small dropout at every sentence
+        boundary. Reverted: under tests/test_voice_worker_e2e.py's real
+        interruption/restart scenarios it segfaulted the whole interpreter —
+        multiple threads (a previous test's still-unwinding playback thread
+        and a new one) call into PortAudio at once, and it is not safe
+        against that. A crash is a strictly worse failure than the dropout
+        it was meant to fix, so afplay — a separate process, isolated by
+        construction — stays; the smoothness issue needs a fix that cannot
+        bring down the interpreter if it is wrong.
+        """
         if not path or self._stop_flag.is_set():
             return
         try:

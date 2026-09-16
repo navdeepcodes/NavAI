@@ -74,6 +74,42 @@ def test_voice_input_falls_back_to_an_error_rather_than_crashing(monkeypatch):
     assert errors and "no backend on this OS" in errors[0]
 
 
+def test_shutdown_stops_the_poll_timer_even_mid_recording(monkeypatch):
+    """_poll_timer is a plain QTimer() with no Qt parent, so it is invisible
+    to ui/app.py's teardown sweep (self.findChildren(QTimer)) — that only
+    walks the real Qt object tree, and this timer was never parented into
+    it. UIController.shutdown() stopped _speaker and _wake but never called
+    into VoiceInputManager at all, so a recording left running at quit kept
+    polling every 100ms through the rest of the app's own shutdown — and an
+    auto-stop firing in that window calls _stop_and_transcribe(), which
+    starts a brand new recognizer thread while everything else is going
+    down. Found via a targeted audit of threading/QTimer lifetime hazards
+    outside the UI layer, not a live crash report — this is the same class
+    of bug the app.py findChildren(QTimer) teardown sweep exists to close,
+    just for a timer that sweep structurally cannot reach.
+    """
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication(sys.argv)
+
+    from voice.voice_input import VoiceInputManager
+
+    manager = VoiceInputManager()
+    monkeypatch.setattr(manager._recorder, "stop", lambda: "/tmp/does-not-matter.wav")
+
+    manager._state = "recording"
+    manager._poll_timer.start()
+    assert manager._poll_timer.isActive()
+
+    manager.shutdown()
+
+    assert not manager._poll_timer.isActive(), (
+        "shutdown() left the auto-stop poll timer running — it can still "
+        "fire during the rest of the app's teardown"
+    )
+    assert manager.state == "idle"
+
+
 # ── wake word ───────────────────────────────────────────────
 
 @pytest.mark.skipif(platform.system() != "Darwin", reason="macOS-only backend")

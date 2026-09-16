@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Iterator
 
+import httpx
 import ollama
 
 from brain.providers.base import (
@@ -83,6 +84,22 @@ DEFAULT_NUM_PREDICT = 8192
 # a repetition penalty is wrong for any model asked to emit structured output.
 STRUCTURED_OUTPUT_OPTIONS = {"presence_penalty": 0.0}
 
+# The ollama-python client's own default is `timeout=None` — no bound at
+# all — deliberately, so a long generation is never cut off mid-answer.
+# Measured directly, that same lack of a bound is a real hang risk: a
+# request that reproduced 100% (tests/test_safety_audit.py, run alone)
+# blocked the calling thread on a raw socket read for 59+ seconds before
+# Ollama finally answered with an HTTP 500 — and had Ollama simply never
+# answered at all, nothing would have recovered that thread, ever, short of
+# killing Mike. httpx's `read` timeout is per-chunk, not a deadline on the
+# whole response — it only fires when nothing at all has arrived for this
+# long, so an actively streaming reply of any length is unaffected no matter
+# how slowly it streams. 180s covers cold prefill (measured up to ~60s even
+# under memory pressure) with real margin, while still turning a genuinely
+# wedged Ollama into the "couldn't reach" error core_runtime already knows
+# how to show instead of an unrecoverable hang.
+_REQUEST_TIMEOUT = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
+
 
 class OllamaProvider(BrainProvider):
 
@@ -107,7 +124,7 @@ class OllamaProvider(BrainProvider):
             "num_ctx": num_ctx,
             "num_predict": num_predict,
         }
-        self._client = ollama.Client(host=host)
+        self._client = ollama.Client(host=host, timeout=_REQUEST_TIMEOUT)
         self._caps: Capabilities | None = None
 
     # ── capabilities ───────────────────────────────────────
@@ -378,7 +395,7 @@ class OllamaProvider(BrainProvider):
                 ),
                 detail=text,
             )
-        if "timeout" in low or "deadline" in low:
+        if "timeout" in low or "deadline" in low or "timed out" in low:
             return BrainError(
                 kind="timeout",
                 message="That took too long. Try again, or use a smaller request.",

@@ -41,11 +41,22 @@ DEFAULTS: dict[str, Any] = {
     # and negations ("do not perform") produced a slow, over-articulated
     # reading of every word. Keep it short — instructions past roughly 60
     # characters destabilised generation and truncated sentences mid-word.
-    "voice_qwen_instruct": "Picking up a conversation. Calm, grounded, matter-of-fact.",
+    #
+    # "Calm, grounded, matter-of-fact" was itself three adjectives — exactly
+    # the pattern the note above says reads slow — which is the likely
+    # cause of a "lazy"-sounding voice. Replaced with situational framing
+    # only, implying momentum instead of describing a mood. Not verified by
+    # ear (this session has no audio output); revert if it sounds worse.
+    "voice_qwen_instruct": "Jumping back into a conversation, mid-thought.",
     "wake_word_enabled": True,
     "edge_enabled": True,
     "reduced_motion": False,
     "onboarding_complete": False,
+
+    # Home's Appearance section. "accent": "mono" or one of the fixed preset
+    # names in ui.panel.style; "theme": "system", "light", or "dark".
+    "accent": "mono",
+    "theme": "system",
 }
 
 _lock = threading.Lock()
