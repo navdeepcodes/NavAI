@@ -227,6 +227,14 @@ def test_close_then_reopen_restores_a_working_window():
 
         assert window.isVisible(), "Show Mike must bring the window back"
         assert not window._torn_down, "reopening must not have needed a restart"
+        # Reproduced live: the window came back and macOS reported it
+        # frontmost, but the input field itself never received keyboard
+        # focus — typing right after landed wherever focus actually was
+        # before, not in Mike. _animate_in() (the hotkey/wake-word path)
+        # already calls this; _show_main_window() has to as well.
+        assert window.page.input._field.hasFocus(), (
+            "Show Mike must focus the input field, not just raise the window"
+        )
     finally:
         _dispose(window)
     print("PASS: close then reopen restores a working window")

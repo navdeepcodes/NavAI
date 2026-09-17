@@ -184,9 +184,17 @@ class MikeWindow(QMainWindow):
         self.tray.show()
 
     def _show_main_window(self) -> None:
+        # Reproduced live: the tray's "Show Mike" brought the window
+        # forward and macOS reported it frontmost, but the input field
+        # itself never received keyboard focus — typing right after landed
+        # wherever focus had actually been before, not in Mike at all.
+        # _animate_in() (the hotkey/wake-word summon path) already calls
+        # focus() explicitly for exactly this reason; this path just never
+        # got the same treatment when it was added.
         self.show()
         self.raise_()
         self.activateWindow()
+        self.page.input.focus()
 
     def _open_home(self) -> None:
         self.home.show()
