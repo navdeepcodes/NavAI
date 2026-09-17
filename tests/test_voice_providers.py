@@ -671,3 +671,64 @@ def test_a_refused_sentence_does_not_cut_off_the_one_being_spoken():
     provider.speaking = False
     speaker.pump()
     assert not speaker._queue, "pump() never delivered the deferred sentence"
+
+
+# ── the worker script path, dev and frozen ────────────────
+
+def test_the_worker_script_resolves_to_a_real_file_in_dev_mode():
+    from voice.providers.qwen import _worker_script_path
+
+    path = _worker_script_path()
+    assert path.name == "qwen_worker.py"
+    assert path.exists(), (
+        "the dev-mode path must point at the real file next to qwen.py"
+    )
+
+
+def test_the_worker_script_resolves_under_meipass_when_frozen(monkeypatch, tmp_path):
+    """Reproduced live: the packaged app's neural voice failed dead silent
+    every time (stderr is discarded on purpose in _ensure_worker) and fell
+    back to the system voice, because Path(__file__).parent pointed inside
+    Mike's own PyInstaller archive once frozen — not a real path the
+    separate voice interpreter could open. Mike.spec now ships
+    qwen_worker.py as a plain data file at the matching relative path
+    (voice/providers/qwen_worker.py) under sys._MEIPASS; this pins that the
+    resolver actually looks there once frozen, instead of at __file__."""
+    import sys
+
+    import voice.providers.qwen as qwen_module
+
+    fake_meipass = tmp_path / "meipass"
+    expected = fake_meipass / "voice" / "providers" / "qwen_worker.py"
+    expected.parent.mkdir(parents=True)
+    expected.write_text("# stand-in for the real worker script\n")
+
+    monkeypatch.setattr(sys, "_MEIPASS", str(fake_meipass), raising=False)
+
+    path = qwen_module._worker_script_path()
+    assert path == expected, (
+        "when frozen, the worker script must resolve under sys._MEIPASS at "
+        "the same relative path it has in the source tree, not at __file__"
+    )
+
+
+def test_ensure_worker_fails_with_a_specific_error_when_the_script_is_missing(monkeypatch, tmp_path):
+    """The old failure mode — spawn a doomed subprocess, let it exit, log a
+    generic "worker exited during startup" with the real reason thrown away
+    (stderr is DEVNULL on purpose) — is exactly what made this bug invisible
+    in the packaged app's own log. Checking existence first, before ever
+    spawning anything, turns a missing worker script into a message that
+    names the actual missing path."""
+    from voice.providers.qwen import QwenVoice
+
+    missing = tmp_path / "nowhere" / "qwen_worker.py"
+    monkeypatch.setattr(
+        "voice.providers.qwen._worker_script_path", lambda: missing
+    )
+
+    provider = QwenVoice()
+    ok = provider._ensure_worker()
+
+    assert not ok
+    assert "qwen_worker.py" in provider.last_failure
+    assert str(missing) in provider.last_failure

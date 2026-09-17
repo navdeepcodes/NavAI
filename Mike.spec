@@ -58,6 +58,20 @@ hidden_imports = [
 
 datas = collect_data_files('soundfile') + collect_data_files('pptx')
 
+# qwen_worker.py is never imported by Mike's own process — it's handed by
+# *path* to a completely separate Python interpreter (the standalone voice
+# install) as a subprocess argument. Compiling it into the PYZ archive like
+# ordinary source (which the tools/ hidden-imports above do on purpose)
+# would make it unopenable by that other interpreter: __file__ inside a
+# frozen module doesn't point at a real path on disk. It has to ship as a
+# plain, on-disk data file instead, at the same relative path it has in the
+# source tree — voice/providers/qwen.py's _worker_script_path() resolves it
+# there via sys._MEIPASS at runtime. Confirmed live: without this, the
+# neural voice failed dead silent in the packaged app (stderr is discarded
+# on purpose in _ensure_worker) and fell back to the system voice every
+# single time.
+datas += [('voice/providers/qwen_worker.py', 'voice/providers')]
+
 a = Analysis(
     ['ui/app.py'],
     pathex=[],

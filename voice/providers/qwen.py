@@ -28,6 +28,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -62,6 +63,33 @@ def voice_home() -> Path | None:
 def _installed_home() -> Path:
     """Where to look, falling back to the supported location for messages."""
     return voice_home() or _voice_home_candidates()[-1]
+
+
+def _worker_script_path() -> Path:
+    """Where qwen_worker.py actually is on disk.
+
+    Reported live: the neural voice silently fell back to the system voice
+    in the packaged app, every time, with no visible error — "worker exited
+    during startup" and nothing else, because stderr is discarded on
+    purpose (see _ensure_worker). Root cause: this used to be
+    `Path(__file__).parent / "qwen_worker.py"`, which is exactly right in
+    the source tree but wrong the moment this module is frozen — PyInstaller
+    compiles this file into its own archive, so `__file__` no longer points
+    at a real path on disk, and qwen_worker.py is not a module Mike's own
+    process imports (nothing here ever does `import qwen_worker`) — it is a
+    plain script file handed by *path* to a completely separate Python
+    interpreter (the standalone voice install), which needs a real file to
+    open, not a location inside Mike's own bundle. A frozen build's data
+    files are extracted to sys._MEIPASS at launch; Mike.spec lists this
+    script under `datas` for exactly that reason, at the same relative
+    path (voice/providers/qwen_worker.py) it has in the source tree, so one
+    resolver covers both.
+    """
+    frozen_base = getattr(sys, "_MEIPASS", None)
+    if frozen_base:
+        return Path(frozen_base) / "voice" / "providers" / "qwen_worker.py"
+    return Path(__file__).parent / "qwen_worker.py"
+
 
 MODEL = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit"
 
@@ -216,7 +244,11 @@ class QwenVoice(VoiceProvider):
             env["MIKE_QWEN_TTS_INSTRUCT"] = self._instruct
             env["MIKE_QWEN_TTS_CHUNK"] = str(self._chunk_seconds)
             env["MIKE_QWEN_TTS_SPEED"] = str(self._speed)
-            worker = Path(__file__).parent / "qwen_worker.py"
+            worker = _worker_script_path()
+            if not worker.exists():
+                self._last_failure = f"worker script missing: {worker}"
+                logger.warning("Qwen TTS %s", self._last_failure)
+                return False
 
             try:
                 self._proc = subprocess.Popen(
