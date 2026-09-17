@@ -49,6 +49,35 @@ def _optional(what: str, start) -> bool:
         return False
 
 
+# Tools tool_registry.py finds by walking the filesystem at runtime
+# (pkgutil.iter_modules) rather than by ordinary `import` — which means a
+# packaged build can drop one silently: PyInstaller's own
+# collect_submodules('tools') was confirmed, by building and inspecting the
+# archive, to under-collect tools.browser/ide/system/permissions even though
+# calling it directly in a REPL returns the correct list (see Mike.spec for
+# the full account). Nothing about that failure raises an exception or logs
+# a warning on its own — the tool just isn't there. This is the guard that
+# turns a future packaging regression into a loud, obvious startup message
+# instead of a capability quietly missing from every session after it ships.
+_EXPECTED_TOOLS = {"browser", "email", "filesystem", "ide", "system", "terminal"}
+
+
+def _check_tool_capabilities(runtime: CoreRuntime) -> None:
+    try:
+        available = set(runtime._tool_executor.registry.available())
+    except Exception:
+        logger.exception("Could not verify tool capabilities at startup.")
+        return
+    missing = _EXPECTED_TOOLS - available
+    if missing:
+        logger.error(
+            "Tool capabilities missing at startup: %s. Mike is running with "
+            "reduced ability — this usually means a packaged build dropped "
+            "a tools/ subpackage. See Mike.spec.",
+            ", ".join(sorted(missing)),
+        )
+
+
 class MikeWindow(QMainWindow):
 
     def __init__(self):
@@ -56,6 +85,7 @@ class MikeWindow(QMainWindow):
         super().__init__()
 
         self.runtime = CoreRuntime()
+        _check_tool_capabilities(self.runtime)
 
         # The settings surface edits real engines, so it is handed the
         # controller's own switches rather than its own copies of state.

@@ -49,3 +49,8 @@ mike-*-task/
 # Audio
 audio/recordings/
 audio/responses/
+
+# PyInstaller build output — Mike.spec is the reproducible recipe; the
+# built .app/.dmg are regenerated from it, not tracked (100+ MB each).
+build/
+dist/

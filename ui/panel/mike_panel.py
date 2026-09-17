@@ -515,6 +515,10 @@ class MikePanel(QWidget):
     #: The "⋯" button asked for Home — Mike's own settings/memory/voice
     #: window, not a drawer bolted onto this floating panel.
     open_home_requested = Signal()
+    #: A background setup check (Ollama reachable, model pulled) finished
+    #: and found a real problem — carries the exact, actionable sentence
+    #: brain.diagnostics already builds, e.g. "run `ollama pull qwen3.5:9b`".
+    _setup_issue_found = Signal(str)
 
     def __init__(self, settings_hooks: dict | None = None) -> None:
         super().__init__()
@@ -525,6 +529,46 @@ class MikePanel(QWidget):
         self._thinking: QWidget | None = None
         self._build()
         self.set_state("idle")
+        self._setup_issue_found.connect(self._show_setup_issue)
+        self._check_setup_async()
+
+    def _check_setup_async(self) -> None:
+        """Whether Mike can actually talk to a brain right now — Ollama
+        reachable, the model pulled — checked once, off the main thread, so
+        a stranger's first launch tells them what to fix instead of their
+        first message silently timing out against a backend that was never
+        there. brain.diagnostics.check_brain() already does the real check
+        and writes the human sentence; this just gets it off the UI thread,
+        since the check itself makes a real network call.
+        """
+        import threading
+
+        def _run() -> None:
+            try:
+                from brain.diagnostics import check_brain
+                result = check_brain()
+            except Exception:
+                return
+            if not result.get("reachable") or not result.get("model_pulled"):
+                self._setup_issue_found.emit(result.get("detail", ""))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _show_setup_issue(self, detail: str) -> None:
+        if not detail or self._stream is not None or self._ledger is not None:
+            # A reply is already in progress — the user found out some
+            # other way (a failed send) and _humanize_error covers that
+            # path already. Don't yank the resting text out from under
+            # something actually happening.
+            return
+        resting = getattr(self, "_resting", None)
+        if resting is None:
+            return
+        resting.set_text(
+            "Before we talk — Mike needs a couple of things set up first.\n\n"
+            + detail
+        )
+        QTimer.singleShot(0, self._fit)
 
     # ── construction ──────────────────────────────────────
     SHADOW = 20   # room around the body for its drop shadow
